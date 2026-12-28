@@ -2,42 +2,79 @@ name: Run Backend Daily
 
 on:
   schedule:
-    - cron: '0 2 * * *'  
-  workflow_dispatch:  
+    - cron: '0 2 * * *'
+  workflow_dispatch:
+    inputs:
+      legacy_through:
+        description: 'Optional verified last legacy UTC daily date (YYYY-MM-DD), first migration only'
+        required: false
+        type: string
 
 permissions:
-    contents: write
+  contents: write
+
+concurrency:
+  group: nt-daily-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   build:
+    # Review branches must not execute a production migration or publish data.
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-
     steps:
-    - name: Checkout repository
-      uses: actions/checkout@v2
+    - uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
 
-    - name: Set up C++ environment
-      uses: aminya/setup-cpp@v1
-      
     - name: Install dependencies
       run: |
         sudo apt-get update
-        sudo apt-get install -y libsqlite3-dev libcurl4-openssl-dev nlohmann-json3-dev
+        sudo apt-get install -y cmake g++ libsqlite3-dev libcurl4-openssl-dev nlohmann-json3-dev
 
-    - name: Build and run backend
+    - name: Audit and migrate legacy database once
+      env:
+        LEGACY_THROUGH: ${{ inputs.legacy_through }}
       run: |
-        cd backend
-        cmake .
-        make
-        ./backend
+        if python - <<'PY'
+        import sqlite3, sys
+        with sqlite3.connect("backend/players.db") as db:
+            exists = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='import_metadata'").fetchone()
+            marker = exists and db.execute("SELECT value FROM import_metadata WHERE key='may13_2026_duplicate_v1'").fetchone()
+            cutoff = exists and db.execute("SELECT value FROM import_metadata WHERE key='legacy_through'").fetchone()
+        sys.exit(0 if marker == (1,) and cutoff is not None else 1)
+        PY
+        then
+          echo "Migration already applied"
+          exit 0
+        fi
+        python backend/audit_duplicate.py --csv "$RUNNER_TEMP/may13_duplicate.csv"
+        cmp backend/may13_duplicate.csv "$RUNNER_TEMP/may13_duplicate.csv"
+        # Legacy importer always fetched previous UTC day. The last DB commit is
+        # normally on that run's UTC day; verify/override if a run crossed midnight.
+        if [ -z "$LEGACY_THROUGH" ]; then
+          [ "$(git log -1 --format=%s -- backend/players.db)" = "Update database" ] || {
+            echo "Unexpected DB commit; verify history and supply legacy_through"; exit 1;
+          }
+          last_commit=$(git log -1 --format=%ct -- backend/players.db)
+          LEGACY_THROUGH=$(date -u -d "@$((last_commit - 86400))" +%F)
+        fi
+        python backend/repair_duplicate.py --legacy-through "$LEGACY_THROUGH" --apply
 
-    - name: Commit changes
+    - name: Build and import
       run: |
-        git config --global user.name "github-actions[bot]"
-        git config --global user.email "github-actions[bot]@users.noreply.github.com"
-        git add ./backend/players.db
+        cmake -S backend -B "$RUNNER_TEMP/nt-backend"
+        cmake --build "$RUNNER_TEMP/nt-backend"
+        "$RUNNER_TEMP/nt-backend/backend" backend/players.db
+
+    - name: Commit and push database
+      run: |
+        git config user.name "github-actions[bot]"
+        git config user.email "github-actions[bot]@users.noreply.github.com"
+        git add backend/players.db
+        if git diff --cached --quiet; then
+          echo "No changes (already imported)"
+          exit 0
+        fi
         git commit -m "Update database"
-
-    - name: Push changes
-      run: git push
-
+        git push
