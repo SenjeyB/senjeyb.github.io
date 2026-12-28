@@ -1,120 +1,106 @@
-#include <iostream>
 #include <curl/curl.h>
 #include <nlohmann/json.hpp>
-#include <math.h>
-#include <time.h>
+#include <ctime>
+#include <functional>
+#include <iostream>
+#include <limits>
+#include <memory>
+#include <set>
 #include "database.cpp"
 
-static size_t WriteCallback(void* contents, size_t size, size_t nmemb, void* userp) {
-    ((std::string*)userp)->append((char*)contents, size * nmemb);
-    return size * nmemb;
-}
+using json = nlohmann::json;
 
-void fetchDataAndProcess() {
-    CURL* curl;
-    CURLcode res;
-    int totalPlayers = 0;
-    curl_global_init(CURL_GLOBAL_ALL);
-    curl = curl_easy_init();
-    if (curl) {
-        long long date = floor(time(NULL) / 60 / 60 / 24) - 1;
-        for(long long p = 1;; p++) {
-            std::string readBuffer;
-            std::string postData = "d=" + std::to_string(date) + "&p=" + std::to_string(p);
-            
-            curl_easy_setopt(curl, CURLOPT_URL, "https://thronebutt.com/api/v0/get/daily");
-            curl_easy_setopt(curl, CURLOPT_POST, 1L);
-            curl_easy_setopt(curl, CURLOPT_POSTFIELDS, postData.c_str());
-            curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, WriteCallback);
-            curl_easy_setopt(curl, CURLOPT_WRITEDATA, &readBuffer);
-    
-            struct curl_slist* headers = NULL;
-            headers = curl_slist_append(headers, "Content-Type: application/x-www-form-urlencoded");
-            curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
-    
-            res = curl_easy_perform(curl);
-            if (res != CURLE_OK) {
-                curl_easy_cleanup(curl);
-                curl = curl_easy_init();
-                break;
-            } else {
-                try {
-                    nlohmann::json jsonData = nlohmann::json::parse(readBuffer);
-    
-                    const auto& entries = jsonData["entries"];
-                    totalPlayers += entries.size();
-                    if(entries.empty()) {
-                        curl_easy_cleanup(curl);
-                        curl = curl_easy_init();
-                        break;
-                    }
-                } catch (nlohmann::json::parse_error& e) {
-                    std::cerr << "Failed to parse JSON: " << e.what() << std::endl;
-                }
-            }
-            curl_easy_cleanup(curl);
-            curl = curl_easy_init();
-        }
-        for(long long p = 1;; p++) {
-            std::string readBuffer;
-            std::string postData = "d=" + std::to_string(date) + "&p=" + std::to_string(p);
-            
-            curl_easy_setopt(curl, CURLOPT_URL, "https://thronebutt.com/api/v0/get/daily");
-            curl_easy_setopt(curl, CURLOPT_POST, 1L);
-            curl_easy_setopt(curl, CURLOPT_POSTFIELDS, postData.c_str());
-            curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, WriteCallback);
-            curl_easy_setopt(curl, CURLOPT_WRITEDATA, &readBuffer);
-    
-            struct curl_slist* headers = NULL;
-            headers = curl_slist_append(headers, "Content-Type: application/x-www-form-urlencoded");
-            curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
-    
-            res = curl_easy_perform(curl);
-            if (res != CURLE_OK) {
-                curl_easy_cleanup(curl);
-                curl = curl_easy_init();
-                break;
-            } else {
-                try {
-                    nlohmann::json jsonData = nlohmann::json::parse(readBuffer);
-    
-                    const auto& entries = jsonData["entries"];
-                    if(entries.empty())
-                    {
-                        curl_easy_cleanup(curl);
-                        curl = curl_easy_init();
-                        break;
-                    }
-                    Database db("players.db");
-                    for (const auto& entry : entries) {
-                        int rank = entry["rank"].get<int>();
-                        std::string name = entry["name"].get<std::string>();
-                        int score = entry["score"].get<int>();
-                        int64_t steamid = entry["steamid"].get<int64_t>();
-                        int adjustedScore = ceil((double)((totalPlayers + 1 - rank) * 1000) / (double)totalPlayers);
-                        if(!name.empty() && score != -1) {
-                            db.updatePlayer(steamid, name, adjustedScore, score);
-                        }
-                    }
-                } catch (nlohmann::json::parse_error& e) {
-                    std::cerr << "Failed to parse JSON: " << e.what() << std::endl;
-                }
-            }
-            curl_easy_cleanup(curl);
-            curl = curl_easy_init();
-        }
-        curl_easy_cleanup(curl);
-    }
-    curl_global_cleanup();
-}
-
-int main() {
+static size_t writeCallback(char* contents, size_t size, size_t nmemb, void* userp) {
     try {
-        fetchDataAndProcess();
-    } catch (const std::exception& e) {
-        std::cerr << "Exception occurred: " << e.what() << std::endl;
-        return 1; 
-    }
-    return 0; 
+        static_cast<std::string*>(userp)->append(contents, size * nmemb);
+        return size * nmemb;
+    } catch (...) { return 0; }
 }
 
+static std::string fetchPage(int64_t day, int64_t page) {
+    std::unique_ptr<CURL,decltype(&curl_easy_cleanup)> curl(curl_easy_init(),curl_easy_cleanup);
+    if (!curl) throw std::runtime_error("Cannot initialize CURL");
+    std::string buffer, post = "d=" + std::to_string(day) + "&p=" + std::to_string(page);
+    curl_easy_setopt(curl.get(),CURLOPT_URL,"https://thronebutt.com/api/v0/get/daily");
+    curl_easy_setopt(curl.get(),CURLOPT_POST,1L);
+    curl_easy_setopt(curl.get(),CURLOPT_POSTFIELDS,post.c_str());
+    curl_easy_setopt(curl.get(),CURLOPT_WRITEFUNCTION,writeCallback);
+    curl_easy_setopt(curl.get(),CURLOPT_WRITEDATA,&buffer);
+    curl_easy_setopt(curl.get(),CURLOPT_CONNECTTIMEOUT,15L);
+    curl_easy_setopt(curl.get(),CURLOPT_TIMEOUT,60L);
+    const auto rc=curl_easy_perform(curl.get());
+    long status=0;
+    curl_easy_getinfo(curl.get(),CURLINFO_RESPONSE_CODE,&status);
+    if (rc!=CURLE_OK || status!=200)
+        throw std::runtime_error("Fetch failed on page "+std::to_string(page)+
+            " (HTTP "+std::to_string(status)+", "+curl_easy_strerror(rc)+")");
+    return buffer;
+}
+
+// Fetch once, validate *all* pages before starting any SQLite write.
+// Keep placeholder entries in the denominator to preserve the original ranking formula.
+static std::vector<PlayerResult> loadDaily(const std::function<std::string(int64_t)>& fetch) {
+    struct Entry { int64_t rank, id, kills; std::string name; };
+    std::vector<Entry> all;
+    std::set<std::string> seenPages;
+    int64_t previousRank=0;
+    bool terminal=false, shortPage=false;
+    for (int64_t p=1;p<=10000;++p) {
+        auto body=json::parse(fetch(p));
+        const auto& entries=body.at("entries");
+        if (!entries.is_array()) throw std::runtime_error("Invalid entries array");
+        if (body.contains("total_entries") &&
+            (!body.at("total_entries").is_number_integer() ||
+             body.at("total_entries").get<int64_t>()!=static_cast<int64_t>(entries.size())))
+            throw std::runtime_error("Page entry count mismatch");
+        if (entries.empty()) { terminal=true; break; }
+        if (shortPage || entries.size()>50 || !seenPages.insert(entries.dump()).second)
+            throw std::runtime_error("Unexpected pagination sequence");
+        shortPage=entries.size()<50;
+        for (const auto& e:entries) {
+            if (!e.at("rank").is_number_integer() || !e.at("steamid").is_number_integer() ||
+                !e.at("score").is_number_integer())
+                throw std::runtime_error("Invalid numeric entry");
+            Entry entry{e.at("rank").get<int64_t>(),e.at("steamid").get<int64_t>(),
+                        e.at("score").get<int64_t>(),e.at("name").get<std::string>()};
+            if (entry.rank<1 || entry.rank<previousRank || entry.id<0 || entry.kills<-1)
+                throw std::runtime_error("Invalid rank, ID or score");
+            previousRank=entry.rank;
+            all.push_back(std::move(entry));
+        }
+    }
+    if (!terminal || all.empty()) throw std::runtime_error("Daily data incomplete or empty");
+    const int64_t count=static_cast<int64_t>(all.size());
+    std::vector<PlayerResult> players;
+    for (const auto& e:all) {
+        if (e.rank>count) throw std::runtime_error("Missing daily entries");
+        if (!e.name.empty() && e.kills!=-1)
+            players.push_back({e.id,e.name,((count+1-e.rank)*1000+count-1)/count,e.kills});
+    }
+    if (players.empty()) throw std::runtime_error("No valid daily results");
+    return players;
+}
+
+#ifndef NT_IMPORT_TEST
+int main(int argc,char** argv) {
+    try {
+        const int64_t day=static_cast<int64_t>(std::time(nullptr))/86400-1;
+        Database db(argc>1 ? argv[1] : "players.db");
+        if (db.alreadyImported(day)) {
+            std::cout << "Day " << day << " already imported; nothing changed\n";
+            return 0;
+        }
+        if (curl_global_init(CURL_GLOBAL_DEFAULT)!=CURLE_OK)
+            throw std::runtime_error("Cannot initialize libcurl");
+        struct Cleanup { ~Cleanup() { curl_global_cleanup(); } } cleanup;
+        const auto players=loadDaily([day](int64_t page){return fetchPage(day,page);});
+        if (db.importDaily(day,players))
+            std::cout<<"Imported day "<<day<<": "<<players.size()<<" results\n";
+        else std::cout<<"Day "<<day<<" already imported; nothing changed\n";
+    } catch (const std::exception& e) {
+        std::cerr<<"Import failed: "<<e.what()<<"\n";
+        return 1;
+    }
+    return 0;
+}
+#endif
